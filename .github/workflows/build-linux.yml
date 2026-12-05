@@ -1,6 +1,9 @@
-name: Build Native Linux x64 Release
+name: Build Astro-Deck Linux x86_64 Runtime
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tests_only:
@@ -9,13 +12,13 @@ on:
         required: false
         default: false
       release_tag:
-        description: "Optional GitHub Release tag to attach the Linux tarball to (e.g. v1.2.25)"
+        description: "Optional GitHub Release tag to attach the runtime tarball to (e.g. v0.1.0)"
         required: false
         default: ""
       version:
-        description: "Package version string (e.g. 1.2.25)"
+        description: "Package version string without leading v (e.g. 0.1.0)"
         required: false
-        default: "1.2.35"
+        default: "0.1.0"
 
 permissions:
   contents: write
@@ -75,6 +78,7 @@ jobs:
           path: |
             Build/anyps5-hybrid/core/relinker/relinker
             Build/anyps5-hybrid/core/libs/libs/*.prx
+            Build/anyps5-hybrid/3rdparty/ps5pkg/ps5pkgx
 
       - name: Stage AnyPS5 setup helper and license
         run: |
@@ -152,9 +156,13 @@ jobs:
           dotnet-version: "8.0.x"
 
       - name: Publish self-contained Avalonia Linux GUI
-        env:
-          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version }}
         run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ inputs.version || '0.1.0' }}"
+          fi
+          export ASTROHYBRID_PACKAGE_VERSION="$VER"
           chmod +x Tools/linux/*.sh
           Tools/linux/publish-gui.sh
           ls -lh dist/astrohybrid-gui/AstroHybrid
@@ -178,7 +186,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: linux-anyps5
-          path: dist/stage/Build/anyps5-hybrid/core
+          path: dist/stage/Build/anyps5-hybrid
 
       - uses: actions/download-artifact@v4
         with:
@@ -195,17 +203,29 @@ jobs:
           name: linux-gui
           path: dist/stage
 
-      - name: Assemble, verify, and archive Linux x64 release
-        env:
-          VER: ${{ inputs.version }}
+      - name: Assemble, verify, and archive Astro-Deck runtime
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VER="${{ inputs.version || '0.1.0' }}"
+            TAG="${{ inputs.release_tag }}"
+          fi
           STAGE="dist/stage"
-          mkdir -p "$STAGE/Tools/linux" "$STAGE/Docs"
+          mkdir -p "$STAGE/Tools/linux" "$STAGE/Docs" "$STAGE/tools" "$STAGE/build"
+          if [ -f "$STAGE/Build/anyps5-hybrid/3rdparty/ps5pkg/ps5pkgx" ]; then
+            cp -a "$STAGE/Build/anyps5-hybrid/3rdparty/ps5pkg/ps5pkgx" "$STAGE/tools/ps5pkgx"
+            chmod +x "$STAGE/tools/ps5pkgx"
+          fi
+          cp -a astro-deck.sh update.sh "$STAGE/"
+          printf '%s\n' "$VER" > "$STAGE/build/version.txt"
           cp -a Tools/linux/. "$STAGE/Tools/linux/"
           [ -d Tools/fsr3 ] && cp -a Tools/fsr3 "$STAGE/Tools/" || true
           [ -d Tools/fsr4 ] && cp -a Tools/fsr4 "$STAGE/Tools/" || true
           cp -a Docs/LINUX.md "$STAGE/Docs/"
+          [ -f Docs/ROADMAP_DECK.md ] && cp -a Docs/ROADMAP_DECK.md "$STAGE/Docs/" || true
           cp -a recomplauncher.json "$STAGE/"
           [ -f NOTICE ] && cp -a NOTICE "$STAGE/" || true
           [ -d licenses ] && cp -a licenses "$STAGE/" || true
@@ -215,13 +235,20 @@ jobs:
             cp -a Source/pipeline-lists/*.kyplst "$STAGE/Build/RunHybrid/PipelineLists/"
           fi
 
-          chmod +x "$STAGE/AstroHybrid" \
+          chmod +x "$STAGE/astro-deck.sh" \
+                   "$STAGE/update.sh" \
+                   "$STAGE/AstroHybrid" \
                    "$STAGE/Build/anyps5-hybrid/core/relinker/relinker" \
                    "$STAGE/Tools/linux/"*.sh \
                    "$STAGE/Tools/linux/"*.py
           find "$STAGE/Tools/fsr3" "$STAGE/Tools/fsr4" -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
 
-          ls -lh "$STAGE/AstroHybrid" \
+          # Bundle non-system shared libraries for SteamOS immutable rootfs.
+          "$STAGE/Tools/linux/bundle-libs.sh" "$STAGE"
+
+          ls -lh "$STAGE/astro-deck.sh" \
+                 "$STAGE/tools/ps5pkgx" \
+                 "$STAGE/AstroHybrid" \
                  "$STAGE/Build/kyty-gpu/kyty_gpu.so" \
                  "$STAGE/Build/anyps5-hybrid/core/relinker/relinker" \
                  "$STAGE/Build/anyps5-hybrid/core/libs/libs/libkernel.prx" \
@@ -231,14 +258,19 @@ jobs:
           # Exercise the exact helper path used by the shipped launcher, without game files.
           test -f "$STAGE/Tools/AnyPS5/LICENSE"
           python3 -I "$STAGE/Tools/AnyPS5/tools/unwrap_self.py" --help
+          usage_out="$("$STAGE/tools/ps5pkgx" 2>&1 || true)"
+          grep -q "usage: ps5pkgx" <<<"$usage_out"
+          "$STAGE/astro-deck.sh" --check-env
+          "$STAGE/update.sh" --help >/dev/null
 
-          OUT="AstroBotPC-AstroHybrid-${VER}-Linux-x64.tar.gz"
+          OUT="AstroDeck-runtime-v${VER}-x86_64.tar.gz"
           tar -C "$STAGE" -czf "$OUT" .
           ls -lh "$OUT"
           sha256sum "$OUT" | tee "${OUT}.sha256"
           echo "ARCHIVE_NAME=$OUT" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
 
-      - name: Upload final Linux x64 archive
+      - name: Upload final Astro-Deck runtime archive
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARCHIVE_NAME }}
@@ -246,10 +278,14 @@ jobs:
             ${{ env.ARCHIVE_NAME }}
             ${{ env.ARCHIVE_NAME }}.sha256
 
-      - name: Attach to GitHub Release (if release_tag specified)
-        if: ${{ inputs.release_tag != '' }}
+      - name: Attach to GitHub Release (on tag push or release_tag input)
+        if: ${{ env.RELEASE_TAG != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: |
-          gh release upload "$TAG" "$ARCHIVE_NAME" --clobber
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Astro-Deck $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" "$ARCHIVE_NAME" "${ARCHIVE_NAME}.sha256" --clobber

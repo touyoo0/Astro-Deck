@@ -107,6 +107,13 @@ def main() -> int:
     if not app0.exists() and not app0.is_symlink():
         relink_or_copy(run / "app0", app0)
 
+    src_image = run / "app0-image.txt"
+    dst_image = hybrid / "app0-image.txt"
+    if src_image.is_file():
+        shutil.copy2(src_image, dst_image)
+    elif dst_image.exists():
+        dst_image.unlink()
+
     for directory in ("_sd_mem", "_trophy"):
         source = run / directory
         target = hybrid / directory

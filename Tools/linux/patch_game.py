@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -29,10 +30,21 @@ ROOT = Path(__file__).resolve().parents[2]
 GENERATED_VARIANTS = (
     "AstroBot-NonRT",
     "AstroBot-Ultrawide",
+    "AstroBot-Deck1610",
     "AstroBot-NonRT-Ultrawide",
+    "AstroBot-NonRT-Deck1610",
     "AstroBot-NonRT-SoftAssert",
     "AstroBot-NonRT-Ultrawide-SoftAssert",
+    "AstroBot-NonRT-Deck1610-SoftAssert",
 )
+
+# Steam Deck internal resolution presets aligned to Astro Bot's 64x8 DRS requirements.
+DECK_RESOLUTIONS: dict[str, tuple[int, int]] = {
+    "540p": (960, 544),
+    "600p": (960, 600),
+    "720p": (1152, 720),
+    "720p-169": (1280, 720),
+}
 
 # (name, original hex, patched hex) ported from AstroHybrid.App/Services/GameSetup.cs.
 SOFT_ASSERT = (
@@ -41,9 +53,32 @@ SOFT_ASSERT = (
     "554889e5eb2a3ded6fbb07488d0dc47fc2074c8d052299e407be1f000000ba0100000031c0e8660eb6ff85c07402cd42488d3d3c54d20731c0e88235fbff909031c05dc3",
 )
 
-# Astro Bot's internal render aspect constant: 16:9 -> 21:9-class (3440x1440).
-# All occurrences are patched, as the Windows setup does.
+# Astro Bot's internal render aspect constant: 16:9 (1.7777778f = 398ee33f).
+# Ultrawide -> 21:9-class (3440x1440 = 8ee31840); Steam Deck -> 16:10 (1.6f = cdcccc3f).
 ULTRAWIDE = ("ultrawide render aspect", "398ee33f", "8ee31840")
+DECK_1610 = ("16:10 render aspect", "398ee33f", "cdcccc3f")
+
+# Byte-verified DRS tier tables & switches from RenderResolutionPatcher.cs.
+INTERNAL_RES_SITES: tuple[tuple[str, str, int, tuple[int, ...], tuple[int, ...]], ...] = (
+    ("return switch cases 0, 3 and 4",
+     "C70780070000C70638040000C3C707000D0000C70650070000C3C707000F0000C70670080000C3",
+     2, (2, 15, 28), (8, 21, 34)),
+    ("jump switch cases 0, 3 and 4",
+     "C70780070000C70638040000EB1AC707000D0000C70650070000EB0CC707000F0000C70670080000",
+     1, (2, 16, 30), (8, 22, 36)),
+    ("return switch cases 1 and 2",
+     "486304814801C8FFE0C70780090000C70658050000C3",
+     2, (11,), (17,)),
+    ("jump switch cases 1 and 2",
+     "486304814801C8FFE0C70780090000C70658050000EB5D",
+     1, (11,), (17,)),
+    ("tier width tables",
+     "800700008009000080090000000D0000000F0000",
+     3, (0, 4, 8, 12, 16), ()),
+    ("tier height tables",
+     "3804000058050000580500005007000070080000",
+     3, (), (0, 4, 8, 12, 16)),
+)
 
 
 LIGHTING = [
@@ -116,12 +151,50 @@ def write_variant(run: Path, base: bytes | bytearray, patches, label: str, writt
     return buffer
 
 
+def create_resolution_variant(source_path: Path, width: int, height: int, suffix: str) -> Path:
+    """Create a fixed internal-resolution binary (aligned 64x8) beside source_path."""
+    if width <= 0 or height <= 0 or (width % 64) != 0 or (height % 8) != 0:
+        raise SystemExit(f"internal resolution {width}x{height} must be positive and 64x8-aligned")
+    data = bytearray(source_path.read_bytes())
+    w_bytes = struct.pack("<I", width)
+    h_bytes = struct.pack("<I", height)
+    for name, sig_hex, expected_count, w_offsets, h_offsets in INTERNAL_RES_SITES:
+        sig = bytes.fromhex(sig_hex)
+        rep = bytearray(sig)
+        for off in w_offsets:
+            rep[off:off + 4] = w_bytes
+        for off in h_offsets:
+            rep[off:off + 4] = h_bytes
+        count = apply_all(data, name, sig, bytes(rep))
+        if count != expected_count:
+            raise SystemExit(
+                f"resolution patch ({suffix} {width}x{height}) failed on {source_path.name}: "
+                f"expected {expected_count} match(es) for '{name}', found {count}"
+            )
+    dest = source_path.with_name(f"{source_path.name}-{suffix}")
+    dest.write_bytes(data)
+    dest.chmod(0o755)
+    return dest
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", default=str(ROOT / "Build" / "RunHybrid"))
     parser.add_argument("--patches", default=str(ROOT / "Source" / "game-patches"))
     parser.add_argument("--game", default=str(ROOT / "Game" / "PPSA21567-app"))
+    parser.add_argument("--create-res", nargs=2, metavar=("SOURCE_EXE", "PRESET"),
+                        help="create a Deck internal-resolution binary (540p, 600p, 720p, 720p-169)")
     args = parser.parse_args(argv)
+
+    if args.create_res:
+        src = Path(args.create_res[0]).expanduser().resolve()
+        preset = args.create_res[1].strip().lower()
+        if preset not in DECK_RESOLUTIONS:
+            raise SystemExit(f"unknown resolution preset {preset!r} (valid: {', '.join(DECK_RESOLUTIONS)})")
+        w, h = DECK_RESOLUTIONS[preset]
+        out = create_resolution_variant(src, w, h, f"Deck{preset}")
+        print(out.name, flush=True)
+        return 0
 
     run = Path(args.run).expanduser().resolve()
     base_path = run / "AstroBot"
@@ -157,6 +230,7 @@ def main(argv: list[str]) -> int:
         "setupAt": dt.datetime.now().isoformat(timespec="seconds"),
         "nonTiledLighting": False,
         "ultrawide": False,
+        "deck1610": False,
         "softAssert": False,
         "variants": written,
     }
@@ -169,11 +243,13 @@ def main(argv: list[str]) -> int:
         except (OSError, ValueError):
             pass
 
-    # Generate the plain ultrawide variant before modifying the base buffer for faster lighting.
-    # Only two executable buffers are needed at this point.
+    # Generate the plain ultrawide and Steam Deck 16:10 variants before modifying base for faster lighting.
     ultra_patch = [(ULTRAWIDE[0], bytes.fromhex(ULTRAWIDE[1]), bytes.fromhex(ULTRAWIDE[2]))]
     if write_variant(run, base, ultra_patch, "Ultrawide", written) is not None:
         features["ultrawide"] = True
+    deck1610_patch = [(DECK_1610[0], bytes.fromhex(DECK_1610[1]), bytes.fromhex(DECK_1610[2]))]
+    if write_variant(run, base, deck1610_patch, "Deck1610", written) is not None:
+        features["deck1610"] = True
 
     # Faster lighting (non-tiled renderer + GI probes off).
     if lighting:
@@ -196,9 +272,12 @@ def main(argv: list[str]) -> int:
         if write_variant(run, nonrt, soft_patch, "NonRT-SoftAssert", written) is not None:
             features["softAssert"] = True
         nonrt_ultra = write_variant(run, nonrt, ultra_patch, "NonRT-Ultrawide", written)
+        nonrt_deck1610 = write_variant(run, nonrt, deck1610_patch, "NonRT-Deck1610", written)
         del nonrt, base
         if nonrt_ultra is not None:
             write_variant(run, nonrt_ultra, soft_patch, "NonRT-Ultrawide-SoftAssert", written)
+        if nonrt_deck1610 is not None:
+            write_variant(run, nonrt_deck1610, soft_patch, "NonRT-Deck1610-SoftAssert", written)
 
     # The launcher selects variants by file existence. A previous installation
     # must not leave an old executable selectable if its signature no longer matches.

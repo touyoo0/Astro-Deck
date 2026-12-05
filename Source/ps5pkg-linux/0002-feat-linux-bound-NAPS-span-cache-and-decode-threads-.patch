@@ -1,0 +1,104 @@
+From acc89c09a4da4125388f698558f19c2cb61ed455 Mon Sep 17 00:00:00 2001
+From: Astro-Deck <astro-deck@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:01:35 +0100
+Subject: [PATCH] feat(linux): bound NAPS span cache and decode threads via env
+
+---
+ src/naps.cpp | 37 ++++++++++++++++++++++++++++++++-----
+ src/naps.h   |  2 ++
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/src/naps.cpp b/src/naps.cpp
+index 534b964..1b4d3ba 100644
+--- a/src/naps.cpp
++++ b/src/naps.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstdlib>
+ #include <thread>
+ 
+ namespace ps5 {
+@@ -59,9 +60,27 @@ u32 delta18(u32 b, u32 a) {
+   return (u32)d;
+ }
+ 
++size_t env_u64(const char* name) {
++  const char* v = std::getenv(name);
++  if (!v || !*v) return 0;
++  char* end = nullptr;
++  unsigned long long parsed = std::strtoull(v, &end, 10);
++  return (end && end != v) ? (size_t)parsed : 0;
++}
++
+ }  // namespace
+ 
+-NapsImage::NapsImage(SourcePtr stored, const Bytes& layout) : stored_(std::move(stored)) { plan(layout); }
++NapsImage::NapsImage(SourcePtr stored, const Bytes& layout) : stored_(std::move(stored)) {
++  if (size_t cache_mib = env_u64("PS5PKG_NAPS_CACHE_MIB"); cache_mib > 0) {
++    // Each NAPS span is at most 256 KiB (4 spans per MiB); keep at least 16 spans (4 MiB).
++    cache_hard_cap_ = std::max<size_t>(16, cache_mib * 4);
++    cache_max_ = std::min(cache_max_, cache_hard_cap_);
++  }
++  if (size_t threads = env_u64("PS5PKG_DECODE_THREADS"); threads > 0) {
++    max_decode_threads_ = (unsigned)std::min<size_t>(threads, 64);
++  }
++  plan(layout);
++}
+ 
+ void NapsImage::plan(const Bytes& lay) {
+   require(lay.size() >= 16, "naps layout too small");
+@@ -214,7 +233,9 @@ void NapsImage::remember(size_t i, Block b) {
+ void NapsImage::decode_many(const std::vector<size_t>& todo) {
+   std::vector<Block> res(todo.size());
+   std::vector<std::string> err(todo.size());
+-  unsigned nt = std::min<unsigned>((unsigned)todo.size(), std::max(1u, std::thread::hardware_concurrency()));
++  unsigned hw = std::max(1u, std::thread::hardware_concurrency());
++  if (max_decode_threads_ > 0) hw = std::min(hw, max_decode_threads_);
++  unsigned nt = std::min<unsigned>((unsigned)todo.size(), hw);
+   std::atomic<size_t> next{0};
+   auto work = [&] {
+     for (size_t k; (k = next++) < todo.size();) {
+@@ -233,7 +254,9 @@ void NapsImage::decode_many(const std::vector<size_t>& todo) {
+     if (!err[k].empty()) throw FormatError(err[k]);
+   {
+     std::lock_guard<std::mutex> lk(mu_);
+-    cache_max_ = std::max(cache_max_, todo.size() + 8);
++    size_t target = std::max(cache_max_, todo.size() + 8);
++    if (cache_hard_cap_ > 0) target = std::min(target, cache_hard_cap_);
++    cache_max_ = target;
+   }
+   for (size_t k = 0; k < todo.size(); k++) remember(todo[k], res[k]);
+ }
+@@ -251,8 +274,12 @@ void NapsImage::read(u64 off, void* buf, size_t n) {
+     std::vector<size_t> todo;
+     size_t i = span_at(off);
+     if (i > 0) i--;
+-    for (; i < spans_.size() && spans_[i].uoff < off + n; i++)
+-      if (spans_[i].uoff + spans_[i].ulen > off && !cached(i)) todo.push_back(i);
++    for (; i < spans_.size() && spans_[i].uoff < off + n; i++) {
++      if (spans_[i].uoff + spans_[i].ulen > off && !cached(i)) {
++        todo.push_back(i);
++        if (cache_hard_cap_ > 0 && todo.size() >= cache_hard_cap_) break;
++      }
++    }
+     if (todo.size() >= 2) decode_many(todo);
+   }
+   while (n) {
+diff --git a/src/naps.h b/src/naps.h
+index 78b4d81..113e05f 100644
+--- a/src/naps.h
++++ b/src/naps.h
+@@ -55,6 +55,8 @@ class NapsImage : public Source {
+   std::list<std::pair<size_t, Block>> lru_;
+   std::unordered_map<size_t, std::list<std::pair<size_t, Block>>::iterator> map_;
+   size_t cache_max_ = 64;
++  size_t cache_hard_cap_ = 0;  // 0 = unbounded growth (legacy); >0 = max cached 256 KiB spans
++  unsigned max_decode_threads_ = 0;  // 0 = hardware_concurrency()
+ };
+ 
+ }  // namespace ps5
+-- 
+2.43.0
+

@@ -117,13 +117,62 @@ def route(sink: str, game: str) -> bool:
     return True
 
 
+def default_source() -> str | None:
+    """Find the best physical microphone source (preferring Deck internal mic over .monitor)."""
+    result = run(["pactl", "get-default-source"])
+    if result and result.returncode == 0:
+        name = result.stdout.strip()
+        if name and not name.endswith(".monitor"):
+            return name
+    listed = run(["pactl", "list", "short", "sources"])
+    if listed and listed.returncode == 0:
+        candidates: list[str] = []
+        for line in listed.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            src = parts[1].strip()
+            if not src or src.endswith(".monitor"):
+                continue
+            candidates.append(src)
+        for preferred in ("acp5x", "vangogh", "sof-hda", "internal", "digital"):
+            for src in candidates:
+                if preferred in src.lower():
+                    return src
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def setup_microphone(source: str = "") -> str | None:
+    """Ensure the built-in microphone is unmuted and active for Astro Bot blow mechanics."""
+    chosen = source or default_source()
+    if not chosen:
+        return None
+    run(["pactl", "set-default-source", chosen])
+    run(["pactl", "set-source-mute", chosen, "0"])
+    return chosen
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sink", default="", help="PipeWire sink name; default: the current default sink")
     parser.add_argument("--game", default="AstroBot", help="PipeWire client name of the game")
     parser.add_argument("--wait", type=float, default=60.0, help="seconds to wait for the game's ports")
+    parser.add_argument("--setup-mic", action="store_true",
+                        help="unmute and select the built-in microphone source (for Astro Bot blow mechanics)")
+    parser.add_argument("--mic-source", default="", help="explicit PipeWire/Pulse audio input source name")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
+
+    if args.setup_mic:
+        mic = setup_microphone(args.mic_source)
+        if not args.quiet:
+            if mic:
+                print(f"route-audio: microphone ready ({mic})")
+            else:
+                print("route-audio: no physical microphone source found", file=sys.stderr)
+        return 0 if mic else 1
 
     sink = args.sink or default_sink()
     if not sink:

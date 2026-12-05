@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Astro-Deck <astro-deck@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:15:00 +0100
+Subject: [PATCH] linux: enable ps5pkg /app0 image backend and ps5pkgx
+
+Build 3rdparty/ps5pkg (using OpenSSL on Linux) and link ps5pkg_core into
+libc on Linux so APS5_APP0_IMAGE and app0.{pkg,ffpfsc,ffpfs,ffpkg,exfat}
+stream directly in place without extraction. Stage reads through a host
+buffer on non-Windows so pread(2) never hits EFAULT on Kyty-protected
+guest pages.
+---
+ cmake/Ps5Pkg.cmake                    | 12 +++++-------
+ core/libs/prx/libc/CMakeLists.txt     |  5 +----
+ core/libs/prx/libc/src/AppArchive.cpp | 27 ++++++++++++++++-----------
+ core/libs/tests/GuestAppArchive.cpp   |  4 ----
+ docs/dev/ENVIRONMENT.md               |  2 +-
+ 5 files changed, 23 insertions(+), 27 deletions(-)
+
+diff --git a/cmake/Ps5Pkg.cmake b/cmake/Ps5Pkg.cmake
+index 23a5915b6c..f497d0c192 100644
+--- a/cmake/Ps5Pkg.cmake
++++ b/cmake/Ps5Pkg.cmake
+@@ -1,8 +1,6 @@
+-if(WIN32)
+-    set(PS5PKG_GPL2_ONLY ON CACHE BOOL "" FORCE)
+-    set(PS5PKG_BUILD_TOOLS ON CACHE BOOL "" FORCE)
+-    if(MINGW)
+-        set(PS5PKG_CORE_COMPILE_OPTIONS -fno-asynchronous-unwind-tables CACHE STRING "" FORCE)
+-    endif()
+-    add_subdirectory(${CMAKE_SOURCE_DIR}/3rdparty/ps5pkg ${CMAKE_BINARY_DIR}/3rdparty/ps5pkg)
++set(PS5PKG_GPL2_ONLY ON CACHE BOOL "" FORCE)
++set(PS5PKG_BUILD_TOOLS ON CACHE BOOL "" FORCE)
++if(MINGW)
++    set(PS5PKG_CORE_COMPILE_OPTIONS -fno-asynchronous-unwind-tables CACHE STRING "" FORCE)
+ endif()
++add_subdirectory(${CMAKE_SOURCE_DIR}/3rdparty/ps5pkg ${CMAKE_BINARY_DIR}/3rdparty/ps5pkg)
+diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
+index 5235cad706..7a19a6e823 100644
+--- a/core/libs/prx/libc/CMakeLists.txt
++++ b/core/libs/prx/libc/CMakeLists.txt
+@@ -127,10 +127,7 @@ target_include_directories(libc PRIVATE
+     ${CMAKE_CURRENT_SOURCE_DIR}/include
+ )
+ 
+-target_link_libraries(libc PRIVATE zarchive)
+-if(WIN32)
+-    target_link_libraries(libc PRIVATE ps5pkg_core)
+-endif()
++target_link_libraries(libc PRIVATE zarchive ps5pkg_core)
+ 
+ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+     target_compile_options(libc PRIVATE -ffp-contract=off)
+diff --git a/core/libs/prx/libc/src/AppArchive.cpp b/core/libs/prx/libc/src/AppArchive.cpp
+index a2bb19793c..5218a91e34 100644
+--- a/core/libs/prx/libc/src/AppArchive.cpp
++++ b/core/libs/prx/libc/src/AppArchive.cpp
+@@ -3,12 +3,11 @@
+ 
+ #include <zarchive/zarchivereader.h>
+ 
+-#if defined(_WIN32)
+ #include <filesource.h>
+ #include <image.h>
+-#endif
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <cstdlib>
+ #include <limits>
+ #include <map>
+@@ -72,7 +71,6 @@ private:
+     std::unique_ptr<ZArchiveReader> reader_;
+ };
+ 
+-#if defined(_WIN32)
+ std::string Folded(std::string_view text) {
+     std::string folded(text);
+     for (auto& value : folded) if (value >= 'A' && value <= 'Z') value = static_cast<char>(value + ('a' - 'A'));
+@@ -147,7 +145,21 @@ public:
+             source = sources_[handle];
+         }
+         try {
++#if defined(_WIN32)
+             source->read(offset, buffer, static_cast<std::size_t>(count));
++#else
++            // Stage through a host buffer so pread(2) never returns EFAULT on
++            // Kyty write-protected guest pages; memcpy triggers the fault handler.
++            std::vector<char> staging(static_cast<std::size_t>(std::min<std::uint64_t>(count, 256u * 1024u)));
++            std::uint64_t copied = 0;
++            while (copied < count) {
++                const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(count - copied, staging.size()));
++                source->read(offset + copied, staging.data(), chunk);
++                std::memcpy(static_cast<char*>(buffer) + copied, staging.data(), chunk);
++                copied += chunk;
++            }
++#endif
+         } catch (const std::exception& error) {
+             throw std::runtime_error(name_ + " is damaged: " + node.name + " cannot be read at offset " + std::to_string(offset) + ": " + error.what());
+         }
+@@ -179,14 +191,9 @@ private:
+     std::mutex mutex_;
+     std::vector<std::shared_ptr<ps5::Source>> sources_;
+ };
+-#endif
+ 
+ std::unique_ptr<Backend> OpenImage(const std::filesystem::path& path) {
+-#if defined(_WIN32)
+     return std::make_unique<ImageBackend>(path);
+-#else
+-    throw std::runtime_error("PS5 packages and images at /app0 need the Windows build: " + path.string());
+-#endif
+ }
+ 
+ struct Archive {
+diff --git a/core/libs/tests/GuestAppArchive.cpp b/core/libs/tests/GuestAppArchive.cpp
+index c289e5cb12..89f2c8d101 100644
+--- a/core/libs/tests/GuestAppArchive.cpp
++++ b/core/libs/tests/GuestAppArchive.cpp
+@@ -253,11 +253,7 @@ void PackageInvalid(const std::filesystem::path& root) {
+     { std::ofstream package(root / "app0.pkg", std::ios::binary); package << "not a package"; }
+     AppArchiveNode node{};
+     bool thrown = false;
+-#if defined(_WIN32)
+     const char* expected = "is not a readable PS5 package or image";
+-#else
+-    const char* expected = "PS5 packages and images at /app0 need the Windows build";
+-#endif
+     try { (void)Lookup("/app0/Readme.TXT", node); } catch (const std::runtime_error& error) { thrown = std::strstr(error.what(), expected) != nullptr; }
+     Require(thrown, "an unreadable app0.pkg was not reported");
+ }
+diff --git a/docs/dev/ENVIRONMENT.md b/docs/dev/ENVIRONMENT.md
+index 150e2ac0f6..d3f4a19944 100644
+--- a/docs/dev/ENVIRONMENT.md
++++ b/docs/dev/ENVIRONMENT.md
+@@ -12,7 +12,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
+ | `ANYPS5_LOADEXEC_TEST_ROOT` | string | `core/libs/tests/GuestLoadExecHost.cpp` |  | directory the load-exec host test reads its guest executable from |
+ | `ANYPS5_POSIX_SPAWN_ROLE` | string | `core/libs/tests/GuestPosixSpawn.cpp` |  | role of the test's own copy spawned as a `posix_spawn` child, which exits or sleeps on it and otherwise fails |
+ | `ANYPS5_TEST_QUOTED_ARGV0` | presence | `core/libs/tests/GuestLoadExecHost.cpp` |  | makes the load-exec test's first argument one with quotes, a backslash and non-ASCII text |
+-| `APS5_APP0_IMAGE` | string | `core/libs/prx/libc/src/AppArchive.cpp` |  | host path of a PS5 fake package or a .ffpfsc, .ffpfs, .ffpkg (UFS2) or exFAT image, read in place as the archive under /app0 below loose files; unset or empty means app0.pkg, app0.ffpfsc, app0.ffpfs, app0.ffpkg or app0.exfat beside app0 when exactly one exists; refused together with app0.zar; Windows only |
++| `APS5_APP0_IMAGE` | string | `core/libs/prx/libc/src/AppArchive.cpp` |  | host path of a PS5 fake package or a .ffpfsc, .ffpfs, .ffpkg (UFS2) or exFAT image, read in place as the archive under /app0 below loose files; unset or empty means app0.pkg, app0.ffpfsc, app0.ffpfs, app0.ffpkg or app0.exfat beside app0 when exactly one exists; refused together with app0.zar |
+ | `APS5_EBOOT` | string | `core/libs/prx/libSceSystemService/Export.cpp` |  | host path of the executable launched for /app0/eboot.bin; unset or empty means the running executable |
+ | `APS5_SKIP_TIMING_TESTS` | string | `core/libs/tests/PreciseWait.cpp` |  | treats the timing tests' runner as preempted, so they skip without probing the clock; an empty value or one starting with 0 leaves the probe on |
+ | `APS5_SYNC_COMPLETION_LABELS_ONLY` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | a resource read waits for the GPU only for labels whose value lands at batch completion (or queued labels), not for labels the GPU itself stores in stream order; an empty value or one starting with `0` leaves it off |
+-- 
+2.43.0

@@ -51,6 +51,31 @@ if [ "$MODE" = "patched" ]; then
       exit 1
     fi
   done
+
+  # 0041 adds the 3rdparty/ps5pkg submodule after the initial submodule update.
+  if [ -f .gitmodules ] && grep -q '3rdparty/ps5pkg' .gitmodules; then
+    echo "== initializing 3rdparty/ps5pkg submodule"
+    git submodule sync -- 3rdparty/ps5pkg
+    git submodule update --init -- 3rdparty/ps5pkg
+    ps5pkg_patches=("$ROOT"/Source/ps5pkg-linux/*.patch)
+    if [ ${#ps5pkg_patches[@]} -gt 0 ]; then
+      (
+        cd "$SRC/3rdparty/ps5pkg"
+        if [ -d .git/rebase-apply ] || [ -d "$(git rev-parse --git-dir)/rebase-apply" ]; then
+          git am --abort || true
+        fi
+        git reset --hard HEAD
+        for patch in "${ps5pkg_patches[@]}"; do
+          echo "== applying ps5pkg/$(basename "$patch")"
+          if ! git -c user.name=local -c user.email=local@localhost am --3way --keep-cr "$patch"; then
+            echo "ps5pkg Linux patch failed; inspect $SRC/3rdparty/ps5pkg and run 'git am --abort'" >&2
+            exit 1
+          fi
+        done
+      )
+    fi
+  fi
+
   echo "== AnyPS5 patched tree: $(git rev-parse HEAD^{tree})"
 elif [ "$MODE" != "stock" ]; then
   echo "unknown mode: $MODE (expected stock or patched)" >&2

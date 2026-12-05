@@ -18,6 +18,8 @@ public sealed record UpdateAsset(string Name, string Url, long Size, string? Sha
 
 public sealed record UpdateInfo(string Version, string Notes, UpdateAsset Asset);
 
+public sealed record UpdateProgressSnapshot(double Fraction, string Message, bool IsError, bool Indeterminate);
+
 /// <summary>
 /// Mirrors AstroHybrid.App/Services/UpdateService.cs: read the repository's
 /// releases, take the newest non-prerelease that carries a launcher package,
@@ -25,12 +27,16 @@ public sealed record UpdateInfo(string Version, string Notes, UpdateAsset Asset)
 /// binary and replace it.
 ///
 /// The Windows launcher accepts any AstroHybrid .zip. On Linux the package must
-/// also name Linux, because applying a Windows build here would replace a working
-/// launcher with an executable that cannot run.
+/// also name Linux (or AstroDeck-runtime), because applying a Windows build here
+/// would replace a working launcher with an executable that cannot run.
 /// </summary>
 public sealed class UpdateService
 {
-    private const string ReleasesApi = "https://api.github.com/repos/imnotsharingmyname/pcportastrobot/releases";
+    private const string DefaultReleasesApi = "https://api.github.com/repos/touyoo0/Astro-Deck/releases";
+    private static string ReleasesApi =>
+        Environment.GetEnvironmentVariable("ASTRO_DECK_RELEASES_API") is { Length: > 0 } custom
+            ? custom
+            : DefaultReleasesApi;
     private const long MaxAssetBytes = 2L * 1024 * 1024 * 1024;
 
     /// <summary>Version compiled into this launcher; compared with the release tag.</summary>
@@ -123,14 +129,13 @@ public sealed class UpdateService
         foreach (var asset in release.Assets)
         {
             var name = asset.Name.ToLowerInvariant();
-            if (!name.Contains("astrohybrid") || !name.Contains("linux"))
-            {
-                continue;
-            }
-
-            if (!(name.EndsWith(".zip", StringComparison.Ordinal) ||
-                  name.EndsWith(".tar.gz", StringComparison.Ordinal) ||
-                  name.EndsWith(".tgz", StringComparison.Ordinal)))
+            bool isAstroDeck = name.StartsWith("astrodeck-runtime-", StringComparison.Ordinal) &&
+                               name.EndsWith(".tar.gz", StringComparison.Ordinal);
+            bool isAstroHybridLinux = name.Contains("astrohybrid") && name.Contains("linux") &&
+                                      (name.EndsWith(".zip", StringComparison.Ordinal) ||
+                                       name.EndsWith(".tar.gz", StringComparison.Ordinal) ||
+                                       name.EndsWith(".tgz", StringComparison.Ordinal));
+            if (!isAstroDeck && !isAstroHybridLinux)
             {
                 continue;
             }
@@ -142,6 +147,104 @@ public sealed class UpdateService
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Parse build/update.progress written atomically by update.sh:
+    ///   "&lt;fraction 0..1 or -1&gt; &lt;message&gt;" or "error &lt;message&gt;".
+    /// </summary>
+    public static UpdateProgressSnapshot? ReadUpdateProgress(string rootDirectory)
+    {
+        var path = Path.Combine(rootDirectory, "build", "update.progress");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            var line = File.ReadAllText(path).Trim();
+            if (line.Length == 0)
+            {
+                return null;
+            }
+            var space = line.IndexOf(' ');
+            var token = space > 0 ? line[..space] : line;
+            var msg = space > 0 ? line[(space + 1)..].Trim() : "";
+            if (string.Equals(token, "error", StringComparison.OrdinalIgnoreCase))
+            {
+                return new UpdateProgressSnapshot(0, msg.Length > 0 ? msg : "Update failed", true, false);
+            }
+            if (double.TryParse(token, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var frac))
+            {
+                bool indeterminate = frac < 0;
+                double clamped = indeterminate ? 0 : Math.Clamp(frac, 0, 1);
+                return new UpdateProgressSnapshot(clamped, msg, false, indeterminate);
+            }
+            return new UpdateProgressSnapshot(0, line, false, true);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Run update.sh in rootDirectory while polling build/update.progress in real time.
+    /// </summary>
+    public static async Task<(bool Success, string Message)> RunUpdateScriptAsync(
+        string rootDirectory,
+        Action<UpdateProgressSnapshot>? onProgress = null,
+        CancellationToken ct = default)
+    {
+        var script = Path.Combine(rootDirectory, "update.sh");
+        if (!File.Exists(script))
+        {
+            return (false, "update.sh not found in installation directory");
+        }
+
+        var psi = new ProcessStartInfo("bash")
+        {
+            WorkingDirectory = rootDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add(script);
+        using var proc = Process.Start(psi);
+        if (proc is null)
+        {
+            return (false, "Could not launch update.sh");
+        }
+
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+
+        while (!proc.HasExited)
+        {
+            if (ReadUpdateProgress(rootDirectory) is { } snap)
+            {
+                onProgress?.Invoke(snap);
+            }
+            try { await Task.Delay(150, ct); } catch (OperationCanceledException) { break; }
+        }
+
+        await proc.WaitForExitAsync(ct);
+        var stderr = (await stderrTask).Trim();
+        _ = await stdoutTask;
+        var finalSnap = ReadUpdateProgress(rootDirectory);
+        if (finalSnap is not null)
+        {
+            onProgress?.Invoke(finalSnap);
+        }
+        if (proc.ExitCode == 0 && finalSnap is not { IsError: true })
+        {
+            return (true, finalSnap?.Message ?? "Update installed — restart Astro-Deck");
+        }
+        var errMsg = finalSnap is { IsError: true } ? finalSnap.Message :
+                     stderr.Length > 0 ? stderr : $"update.sh exited with code {proc.ExitCode}";
+        return (false, errMsg);
     }
 
     internal static bool IsNewer(string candidate, string current)

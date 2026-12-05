@@ -1,0 +1,477 @@
+From d6567ffffd163f8ac29f154959e0a6731a592ce9 Mon Sep 17 00:00:00 2001
+From: Astro-Deck <astro-deck@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:14:21 +0100
+Subject: [PATCH] feat(linux): port ps5pkg_core and ps5pkgx to Linux with
+ OpenSSL
+
+---
+ CMakeLists.txt |  12 +++--
+ src/common.cpp |  94 ++++++++++++++++++++++++++++++++++-
+ src/crypto.cpp | 130 +++++++++++++++++++++++++++++++++++++++++++++++++
+ src/exfat.cpp  |  38 ++++++++++++---
+ src/pkg.cpp    |  17 ++++++-
+ 5 files changed, 278 insertions(+), 13 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index badf640..b242dab 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,10 +11,10 @@ option(PS5PKG_BUILD_TOOLS "Build the ps5pkgx command-line tool" ON)
+ # always gets its own copy of the core built with the default options.
+ set(PS5PKG_CORE_COMPILE_OPTIONS "" CACHE STRING "Extra compile options for the ps5pkg_core library")
+ 
++find_package(Threads REQUIRED)
+ if(NOT WIN32)
+-  message(FATAL_ERROR "ps5pkg_core needs Windows for now (crypto.cpp uses Windows CNG)")
++  find_package(OpenSSL REQUIRED)
+ endif()
+-find_package(Threads REQUIRED)
+ 
+ function(ps5pkg_add_core name)
+   add_library(${name} STATIC
+@@ -36,8 +36,12 @@ function(ps5pkg_add_core name)
+   if(PS5PKG_GPL2_ONLY)
+     target_compile_definitions(${name} PRIVATE PS5PKG_NO_ENTRY_NAMES)
+   endif()
+-  target_compile_definitions(${name} PUBLIC UNICODE _UNICODE NOMINMAX)
+-  target_link_libraries(${name} PUBLIC bcrypt Threads::Threads)
++  if(WIN32)
++    target_compile_definitions(${name} PUBLIC UNICODE _UNICODE NOMINMAX)
++    target_link_libraries(${name} PUBLIC bcrypt Threads::Threads)
++  else()
++    target_link_libraries(${name} PUBLIC OpenSSL::Crypto Threads::Threads)
++  endif()
+ endfunction()
+ 
+ ps5pkg_add_core(ps5pkg_core)
+diff --git a/src/common.cpp b/src/common.cpp
+index a015c88..3033498 100644
+--- a/src/common.cpp
++++ b/src/common.cpp
+@@ -1,12 +1,17 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "fs.h"
+ 
++#ifdef _WIN32
+ #include <windows.h>
++#else
++#include <cwctype>
++#endif
+ #include <algorithm>
+ #include <map>
+ 
+ namespace ps5 {
+ 
++#ifdef _WIN32
+ std::wstring utf8_to_wide(const std::string& s) {
+   if (s.empty()) return {};
+   int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+@@ -22,6 +27,76 @@ std::string wide_to_utf8(const std::wstring& w) {
+   WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+   return s;
+ }
++#else
++std::wstring utf8_to_wide(const std::string& s) {
++  std::wstring w;
++  w.reserve(s.size());
++  const auto* p = (const u8*)s.data();
++  size_t i = 0, n = s.size();
++  while (i < n) {
++    u8 b = p[i];
++    u32 cp = 0xFFFD;
++    if (b < 0x80) {
++      cp = b;
++      i += 1;
++    } else if ((b & 0xE0) == 0xC0 && i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
++      cp = ((u32)(b & 0x1F) << 6) | (u32)(p[i + 1] & 0x3F);
++      if (cp < 0x80) cp = 0xFFFD;
++      i += 2;
++    } else if ((b & 0xF0) == 0xE0 && i + 2 < n && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
++      cp = ((u32)(b & 0x0F) << 12) | ((u32)(p[i + 1] & 0x3F) << 6) | (u32)(p[i + 2] & 0x3F);
++      if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
++      i += 3;
++    } else if ((b & 0xF8) == 0xF0 && i + 3 < n && (p[i + 1] & 0xC0) == 0x80 &&
++               (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
++      cp = ((u32)(b & 0x07) << 18) | ((u32)(p[i + 1] & 0x3F) << 12) |
++           ((u32)(p[i + 2] & 0x3F) << 6) | (u32)(p[i + 3] & 0x3F);
++      if (cp < 0x10000 || cp > 0x10FFFF) cp = 0xFFFD;
++      i += 4;
++    } else {
++      i += 1;
++    }
++    w.push_back((wchar_t)cp);
++  }
++  return w;
++}
++
++std::string wide_to_utf8(const std::wstring& w) {
++  std::string s;
++  s.reserve(w.size());
++  for (size_t i = 0; i < w.size(); i++) {
++    u32 cp = (u32)w[i];
++    // Handle UTF-16 surrogate pairs if any were decoded from exFAT UTF-16LE entries.
++    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < w.size()) {
++      u32 lo = (u32)w[i + 1];
++      if (lo >= 0xDC00 && lo <= 0xDFFF) {
++        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
++        i++;
++      } else {
++        cp = 0xFFFD;
++      }
++    } else if ((cp >= 0xDC00 && cp <= 0xDFFF) || cp > 0x10FFFF) {
++      cp = 0xFFFD;
++    }
++    if (cp < 0x80) {
++      s.push_back((char)cp);
++    } else if (cp < 0x800) {
++      s.push_back((char)(0xC0 | (cp >> 6)));
++      s.push_back((char)(0x80 | (cp & 0x3F)));
++    } else if (cp < 0x10000) {
++      s.push_back((char)(0xE0 | (cp >> 12)));
++      s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
++      s.push_back((char)(0x80 | (cp & 0x3F)));
++    } else {
++      s.push_back((char)(0xF0 | (cp >> 18)));
++      s.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
++      s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
++      s.push_back((char)(0x80 | (cp & 0x3F)));
++    }
++  }
++  return s;
++}
++#endif
+ 
+ std::vector<std::wstring> split_path(const std::wstring& p) {
+   std::vector<std::wstring> out;
+@@ -73,9 +148,20 @@ void Sink::zeros(u64 n) {
+ 
+ static bool name_less(const std::wstring& a, const std::wstring& b, bool ci) {
+   if (!ci) return a < b;
++#ifdef _WIN32
+   int r = CompareStringOrdinal(a.data(), (int)a.size(), b.data(), (int)b.size(), TRUE);
+   if (r == CSTR_EQUAL) return a < b;
+   return r == CSTR_LESS_THAN;
++#else
++  size_t n = std::min(a.size(), b.size());
++  for (size_t i = 0; i < n; i++) {
++    wint_t ca = std::towlower((wint_t)a[i]);
++    wint_t cb = std::towlower((wint_t)b[i]);
++    if (ca != cb) return ca < cb;
++  }
++  if (a.size() != b.size()) return a.size() < b.size();
++  return a < b;
++#endif
+ }
+ 
+ std::unique_ptr<TreeNode> build_tree(const std::vector<WriteItem>& items, bool ci) {
+@@ -84,7 +170,13 @@ std::unique_ptr<TreeNode> build_tree(const std::vector<WriteItem>& items, bool c
+   std::map<std::wstring, TreeNode*> index;
+   auto key_of = [&](const std::wstring& s) {
+     std::wstring k = s;
+-    if (ci) CharLowerBuffW(k.data(), (DWORD)k.size());
++    if (ci) {
++#ifdef _WIN32
++      CharLowerBuffW(k.data(), (DWORD)k.size());
++#else
++      for (auto& c : k) c = (wchar_t)std::towlower((wint_t)c);
++#endif
++    }
+     return k;
+   };
+   for (const auto& it : items) {
+diff --git a/src/crypto.cpp b/src/crypto.cpp
+index 1ced18f..788d31d 100644
+--- a/src/crypto.cpp
++++ b/src/crypto.cpp
+@@ -1,14 +1,21 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "crypto.h"
+ 
++#ifdef _WIN32
+ #include <windows.h>
+ #include <bcrypt.h>
+ #pragma comment(lib, "bcrypt.lib")
++#else
++#include <openssl/bn.h>
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
++#endif
+ 
+ namespace ps5 {
+ 
+ namespace {
+ 
++#ifdef _WIN32
+ struct Alg {
+   BCRYPT_ALG_HANDLE h = nullptr;
+   Alg(LPCWSTR id, ULONG flags) {
+@@ -44,6 +51,39 @@ Bytes hash_with(BCRYPT_ALG_HANDLE alg, const Bytes* key, const void* p, size_t n
+   BCryptDestroyHash(h);
+   return out;
+ }
++#else
++struct OpenSslAes128 {
++  EVP_CIPHER_CTX* enc = nullptr;
++  EVP_CIPHER_CTX* dec = nullptr;
++  explicit OpenSslAes128(const u8 key[16]) {
++    enc = EVP_CIPHER_CTX_new();
++    dec = EVP_CIPHER_CTX_new();
++    if (!enc || !dec ||
++        EVP_EncryptInit_ex(enc, EVP_aes_128_ecb(), nullptr, key, nullptr) != 1 ||
++        EVP_CIPHER_CTX_set_padding(enc, 0) != 1 ||
++        EVP_DecryptInit_ex(dec, EVP_aes_128_ecb(), nullptr, key, nullptr) != 1 ||
++        EVP_CIPHER_CTX_set_padding(dec, 0) != 1) {
++      if (enc) EVP_CIPHER_CTX_free(enc);
++      if (dec) EVP_CIPHER_CTX_free(dec);
++      throw IoError("AES key setup failed");
++    }
++  }
++  ~OpenSslAes128() {
++    if (enc) EVP_CIPHER_CTX_free(enc);
++    if (dec) EVP_CIPHER_CTX_free(dec);
++  }
++};
++
++struct BnPtr {
++  BIGNUM* p = nullptr;
++  BnPtr() = default;
++  explicit BnPtr(BIGNUM* ptr) : p(ptr) {}
++  ~BnPtr() { if (p) BN_free(p); }
++  BnPtr(const BnPtr&) = delete;
++  BnPtr& operator=(const BnPtr&) = delete;
++  operator BIGNUM*() const { return p; }
++};
++#endif
+ 
+ // --- Keccak-f[1600] for SHA3-256 ---
+ const u64 kRC[24] = {
+@@ -74,9 +114,27 @@ void keccakf(u64 a[25]) {
+ 
+ }  // namespace
+ 
++#ifdef _WIN32
+ Bytes sha256(const void* p, size_t n) { return hash_with(alg_sha256(), nullptr, p, n); }
+ 
+ Bytes hmac_sha256(const Bytes& key, const void* p, size_t n) { return hash_with(alg_hmac(), &key, p, n); }
++#else
++Bytes sha256(const void* p, size_t n) {
++  Bytes out(32);
++  unsigned int len = 0;
++  if (EVP_Digest(p, n, out.data(), &len, EVP_sha256(), nullptr) != 1 || len != 32)
++    throw IoError("EVP_Digest(SHA256) failed");
++  return out;
++}
++
++Bytes hmac_sha256(const Bytes& key, const void* p, size_t n) {
++  Bytes out(32);
++  unsigned int len = 0;
++  if (!HMAC(EVP_sha256(), key.data(), (int)key.size(), (const unsigned char*)p, n, out.data(), &len) || len != 32)
++    throw IoError("HMAC(SHA256) failed");
++  return out;
++}
++#endif
+ 
+ Bytes sha3_256(const void* p, size_t n) {
+   u64 st[25] = {};
+@@ -100,6 +158,7 @@ Bytes sha3_256(const void* p, size_t n) {
+   return out;
+ }
+ 
++#ifdef _WIN32
+ Aes128::Aes128(const u8 key[16]) {
+   BCRYPT_KEY_HANDLE k = nullptr;
+   if (!alg_aes() || BCryptGenerateSymmetricKey(alg_aes(), &k, nullptr, 0, (PUCHAR)key, 16, 0) != 0)
+@@ -118,6 +177,33 @@ void Aes128::decrypt(u8* p, size_t n) {
+   if (BCryptDecrypt((BCRYPT_KEY_HANDLE)key_, p, (ULONG)n, nullptr, nullptr, 0, p, (ULONG)n, &got, 0) != 0)
+     throw IoError("AES decrypt failed");
+ }
++#else
++Aes128::Aes128(const u8 key[16]) : key_(new OpenSslAes128(key)) {}
++Aes128::~Aes128() { delete static_cast<OpenSslAes128*>(key_); }
++
++void Aes128::encrypt(u8* p, size_t n) {
++  auto* ctx = static_cast<OpenSslAes128*>(key_)->enc;
++  while (n > 0) {
++    int chunk = (int)std::min<size_t>(n, 1u << 30);
++    int outl = 0;
++    if (EVP_EncryptUpdate(ctx, p, &outl, p, chunk) != 1 || outl != chunk)
++      throw IoError("AES encrypt failed");
++    p += chunk;
++    n -= (size_t)chunk;
++  }
++}
++void Aes128::decrypt(u8* p, size_t n) {
++  auto* ctx = static_cast<OpenSslAes128*>(key_)->dec;
++  while (n > 0) {
++    int chunk = (int)std::min<size_t>(n, 1u << 30);
++    int outl = 0;
++    if (EVP_DecryptUpdate(ctx, p, &outl, p, chunk) != 1 || outl != chunk)
++      throw IoError("AES decrypt failed");
++    p += chunk;
++    n -= (size_t)chunk;
++  }
++}
++#endif
+ void Aes128::cbc_decrypt(u8* p, size_t n, const u8 iv[16]) {
+   u8 prev[16], cur[16];
+   memcpy(prev, iv, 16);
+@@ -131,6 +217,7 @@ void Aes128::cbc_decrypt(u8* p, size_t n, const u8 iv[16]) {
+ 
+ Bytes rsa_decrypt_pkcs1(const Bytes& cipher, const Bytes& mod, const Bytes& e, const Bytes& p,
+                         const Bytes& q) {
++#ifdef _WIN32
+   if (!alg_rsa()) return {};
+   BCRYPT_RSAKEY_BLOB hdr{};
+   hdr.Magic = BCRYPT_RSAPRIVATE_MAGIC;
+@@ -157,6 +244,49 @@ Bytes rsa_decrypt_pkcs1(const Bytes& cipher, const Bytes& mod, const Bytes& e, c
+   if (st != 0) return {};
+   out.resize(got);
+   return out;
++#else
++  if (mod.size() < 11 || cipher.size() != mod.size()) return {};
++  BN_CTX* ctx = BN_CTX_new();
++  if (!ctx) return {};
++  struct CtxGuard {
++    BN_CTX* c;
++    ~CtxGuard() { BN_CTX_free(c); }
++  } guard{ctx};
++
++  BnPtr bn_c(BN_bin2bn(cipher.data(), (int)cipher.size(), nullptr));
++  BnPtr bn_n(BN_bin2bn(mod.data(), (int)mod.size(), nullptr));
++  BnPtr bn_e(BN_bin2bn(e.data(), (int)e.size(), nullptr));
++  BnPtr bn_p(BN_bin2bn(p.data(), (int)p.size(), nullptr));
++  BnPtr bn_q(BN_bin2bn(q.data(), (int)q.size(), nullptr));
++  BnPtr p1(BN_new()), q1(BN_new()), phi(BN_new()), d(BN_new());
++  BnPtr dmp1(BN_new()), dmq1(BN_new()), iqmp(BN_new());
++  BnPtr m1(BN_new()), m2(BN_new()), h(BN_new()), m(BN_new());
++  if (!bn_c || !bn_n || !bn_e || !bn_p || !bn_q || !p1 || !q1 || !phi || !d ||
++      !dmp1 || !dmq1 || !iqmp || !m1 || !m2 || !h || !m)
++    return {};
++  if (BN_cmp(bn_c, bn_n) >= 0) return {};
++
++  // CRT RSA decryption: d = e^-1 mod (p-1)(q-1), m = m2 + (iqmp*(m1 - m2) mod p)*q
++  if (!BN_sub(p1, bn_p, BN_value_one()) || !BN_sub(q1, bn_q, BN_value_one()) ||
++      !BN_mul(phi, p1, q1, ctx) || !BN_mod_inverse(d, bn_e, phi, ctx) ||
++      !BN_mod(dmp1, d, p1, ctx) || !BN_mod(dmq1, d, q1, ctx) ||
++      !BN_mod_inverse(iqmp, bn_q, bn_p, ctx))
++    return {};
++  if (!BN_mod_exp(m1, bn_c, dmp1, bn_p, ctx) || !BN_mod_exp(m2, bn_c, dmq1, bn_q, ctx))
++    return {};
++  if (!BN_mod_sub(h, m1, m2, bn_p, ctx) || !BN_mod_mul(h, h, iqmp, bn_p, ctx) ||
++      !BN_mul(h, h, bn_q, ctx) || !BN_add(m, m2, h))
++    return {};
++
++  Bytes em(mod.size());
++  if (BN_bn2binpad(m, em.data(), (int)em.size()) != (int)em.size()) return {};
++  // PKCS#1 v1.5 type 2 (encryption) unpadding: 0x00 0x02 <>=8 non-zero bytes> 0x00 <payload>
++  if (em[0] != 0x00 || em[1] != 0x02) return {};
++  size_t sep = 2;
++  while (sep < em.size() && em[sep] != 0x00) ++sep;
++  if (sep < 10 || sep >= em.size()) return {};
++  return Bytes(em.begin() + (ptrdiff_t)(sep + 1), em.end());
++#endif
+ }
+ 
+ XtsSource::XtsSource(SourcePtr base, const u8 data_key[16], const u8 tweak_key[16], u32 sector_size,
+diff --git a/src/exfat.cpp b/src/exfat.cpp
+index 3a9cd82..1fc17e4 100644
+--- a/src/exfat.cpp
++++ b/src/exfat.cpp
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "exfat.h"
+ 
++#ifdef _WIN32
+ #include <windows.h>
++#endif
+ #include <algorithm>
+ 
+ namespace ps5 {
+@@ -11,16 +13,36 @@ namespace {
+ // exFAT timestamp: DOS date/time + 10ms increment + UTC offset.
+ u64 exfat_time_to_filetime(u32 ts, u8 ms10, u8 utc) {
+   if (!ts) return 0;
++  int year = 1980 + (int)(ts >> 25);
++  int month = (int)((ts >> 21) & 15);
++  int day = (int)((ts >> 16) & 31);
++  int hour = (int)((ts >> 11) & 31);
++  int minute = (int)((ts >> 5) & 63);
++  int second = (int)((ts & 31) * 2);
++#ifdef _WIN32
+   SYSTEMTIME st{};
+-  st.wYear = (WORD)(1980 + (ts >> 25));
+-  st.wMonth = (WORD)((ts >> 21) & 15);
+-  st.wDay = (WORD)((ts >> 16) & 31);
+-  st.wHour = (WORD)((ts >> 11) & 31);
+-  st.wMinute = (WORD)((ts >> 5) & 63);
+-  st.wSecond = (WORD)((ts & 31) * 2);
++  st.wYear = (WORD)year;
++  st.wMonth = (WORD)month;
++  st.wDay = (WORD)day;
++  st.wHour = (WORD)hour;
++  st.wMinute = (WORD)minute;
++  st.wSecond = (WORD)second;
+   FILETIME ft;
+   if (!SystemTimeToFileTime(&st, &ft)) return 0;
+   u64 v = ((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
++#else
++  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59)
++    return 0;
++  // Howard Hinnant's days_from_civil (days since 1970-01-01).
++  i64 y = year - (month <= 2 ? 1 : 0);
++  i64 era = (y >= 0 ? y : y - 399) / 400;
++  u32 yoe = (u32)(y - era * 400);
++  u32 doy = (153u * (u32)(month + (month > 2 ? -3 : 9)) + 2u) / 5u + (u32)day - 1u;
++  u32 doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
++  i64 days = era * 146097LL + (i64)doe - 719468LL;
++  i64 unix_sec = days * 86400LL + (i64)hour * 3600LL + (i64)minute * 60LL + (i64)second;
++  u64 v = unix_to_filetime(unix_sec);
++#endif
+   v += (u64)ms10 * 100000ULL;
+   if (utc & 0x80) {
+     int off = (int)(int8_t)(u8)(utc << 1) / 2;  // signed 7-bit, 15-minute units
+@@ -66,7 +88,9 @@ std::unique_ptr<ExfatVolume> ExfatVolume::open(SourcePtr src) {
+     if (t == 0) break;
+     if (t == 0x83) {
+       u8 n = std::min<u8>(rootdir[p + 1], 11);
+-      v->label_.assign((const wchar_t*)&rootdir[p + 2], n);
++      v->label_.clear();
++      v->label_.reserve(n);
++      for (u8 k = 0; k < n; k++) v->label_ += (wchar_t)le16(&rootdir[p + 2 + 2 * k]);
+     }
+   }
+   v->walk(rootdir, L"", 0);
+diff --git a/src/pkg.cpp b/src/pkg.cpp
+index 082423f..34d29a7 100644
+--- a/src/pkg.cpp
++++ b/src/pkg.cpp
+@@ -150,10 +150,25 @@ Bytes enc_key(const Bytes& ekpfs, const u8 seed[16], bool new_crypt) {
+   return hmac_sha256(key, d);  // [0:16] tweak key, [16:32] data key
+ }
+ 
++bool wcs_ieq(const wchar_t* a, const wchar_t* b) {
++#ifdef _WIN32
++  return _wcsicmp(a, b) == 0;
++#else
++  while (*a && *b) {
++    wchar_t ca = (*a >= L'A' && *a <= L'Z') ? (wchar_t)(*a - L'A' + L'a') : *a;
++    wchar_t cb = (*b >= L'A' && *b <= L'Z') ? (wchar_t)(*b - L'A' + L'a') : *b;
++    if (ca != cb) return false;
++    ++a;
++    ++b;
++  }
++  return *a == *b;
++#endif
++}
++
+ int find_file(PfsVolume& v, const wchar_t* name) {
+   const auto& e = v.entries();
+   for (size_t i = 0; i < e.size(); i++)
+-    if (!e[i].dir && _wcsicmp(e[i].path.c_str(), name) == 0) return (int)i;
++    if (!e[i].dir && wcs_ieq(e[i].path.c_str(), name)) return (int)i;
+   return -1;
+ }
+ 
+-- 
+2.43.0
+

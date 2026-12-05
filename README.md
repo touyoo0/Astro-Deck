@@ -1,3 +1,38 @@
+# Astro-Deck — Astro Bot Native Port for Steam Deck (SteamOS)
+
+Dedicated **Steam Deck (SteamOS)** fork of [AstroHybrid (`imnotsharingmyname/pcportastrobot`)](https://github.com/imnotsharingmyname/pcportastrobot) with a one-click Desktop Mode installer (`AstroDeck-Setup-x86_64.AppImage`), native Linux `.pkg` streaming (OpenSSL), a 16:10 gamepad-first Gaming Mode Home Screen, and an in-app auto-updater (`update.sh`).
+
+## Steam Deck Quick Start
+
+1. **Desktop Mode (once):** Download [`AstroDeck-Setup-x86_64.AppImage`](https://github.com/touyoo0/Astro-Deck/releases/latest), double-click it, pick your own legal Astro Bot source (`.pkg`, `.zar`, `.exfat`/`.ffpfsc`, or dump folder `PPSA21567-app`) and destination (Internal SSD or microSD), then click **Install Astro-Deck**.
+2. **Automatic setup (~2 min, no `distrobox`):** Downloads the prebuilt Linux runtime (`AstroDeck-runtime-v*-x86_64.tar.gz`), verifies its SHA-256, extracts only startup files (~260 MB), relinks `AstroBot` locally, and **adds Astro Bot to Steam** with Gaming Mode artworks (`hero`, `grid`, `logo`, `icon`).
+3. **Gaming Mode:** Launch **Astro Bot** from your Steam Library. Navigate the **16:10 Home Screen** with the Deck controls (**Play**, **Options**, **Trophies**, **What's New / Update**, **Quit**). In-app updates never touch your `.pkg`/dump, saves (`_sd_mem`, `_sd`, `_trophy`), or `mods/`.
+
+### Recommended Steam Deck Profiles (`astro-deck.sh --profile <name>`)
+
+| Profile | Target Hardware | Internal Resolution | Aspect | FPS Cap | Present Mode | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `balanced` *(default)* | LCD & OLED | 540p (`960×544`) | 16:10 | 40 FPS | FIFO | NonRT lighting, 7 GiB unified arena, CP 1-thread scale |
+| `lcd40` | Steam Deck LCD (40 Hz) | 540p (`960×544`) | 16:10 | 40 FPS | FIFO | Set SteamOS QAM refresh rate to 40 Hz |
+| `oled45` | Steam Deck OLED (90 Hz) | 600p (`960×600`) | 16:10 | 45 FPS | FIFO | Exact half of 90 Hz OLED refresh rate |
+| `battery` | LCD & OLED | 540p (`960×544`) | 16:10 | 30 FPS | FIFO | Lowest TDP / fan noise |
+| `quality` | LCD & OLED | 720p (`1152×720`) | 16:10 | 30 FPS | FIFO | Higher clarity, heavier GPU load |
+
+### Steam Deck Playtest Table (PPSA21567 v01.019.000)
+
+| Galaxy / Area | LCD 60 Hz (`lcd40` / `battery`) | OLED 90 Hz (`oled45`) | Controls (Gyro / Mic / Triggers) | Status / Notes |
+| --- | --- | --- | --- | --- |
+| Crash Site (Hub) | *Pending hardware playtest* | *Pending hardware playtest* | Xbox/Deck icons, Gyro ON, Mic auto-unmute, Twin-Frog ON | Ready for v0.1.0 playtest |
+| Gorilla Nebula (Sky Garden, etc.) | *Pending hardware playtest* | *Pending hardware playtest* | — | Test with `balanced` / `oled45` |
+| Tentacle System | *Pending hardware playtest* | *Pending hardware playtest* | — | — |
+| Serpent Starway | *Pending hardware playtest* | *Pending hardware playtest* | — | — |
+| Camo Cosmos | *Pending hardware playtest* | *Pending hardware playtest* | — | — |
+| Feather Cluster | *Pending hardware playtest* | *Pending hardware playtest* | — | — |
+
+See [Docs/ROADMAP_DECK.md](Docs/ROADMAP_DECK.md) for the full Steam Deck engineering roadmap.
+
+---
+
 # Astro Bot — Native PC Port (AstroHybrid)
 
 <a href="https://recomplauncher.com/game/pcportastrobot"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>

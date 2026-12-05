@@ -22,9 +22,16 @@ ANYPS5 = ROOT / "Tools" / "AnyPS5"
 RUN = BUILD / "Run"
 RUN_HYBRID = BUILD / "RunHybrid"
 ELF_INPUT = BUILD / "elf-input"
+PKG_SOURCE = BUILD / "PkgSource"
 GAME = ROOT / "Game" / "PPSA21567-app"
 TITLE_ID = "PPSA21567"
 TESTED_VERSION = "01.019.000"
+IMAGE_EXTENSIONS = (".pkg", ".ffpfsc", ".ffpfs", ".ffpkg", ".exfat")
+APP0_IMAGE_FILE = "app0-image.txt"
+DEFAULT_ARGS_TXT = (
+    "-package -sequence product -mode product -odxBinary "
+    "-perfDisplay false -debugDisplay false -debugInput false\n"
+)
 
 
 def log(message: str) -> None:
@@ -49,6 +56,127 @@ def find_libs() -> Path:
         if libs.is_dir():
             return libs
     fail(f"system libraries not found under {BUILD}; run Tools/linux/build-anyps5.sh first")
+
+
+def is_image_source(path: Path) -> bool:
+    return path.suffix.lower() in IMAGE_EXTENSIONS
+
+
+def find_ps5pkgx() -> Path:
+    env_tool = os.environ.get("ASTRO_DECK_PS5PKGX", "").strip()
+    if env_tool:
+        candidate = Path(env_tool).expanduser().resolve()
+        if candidate.is_file():
+            return candidate
+        fail(f"ASTRO_DECK_PS5PKGX points to missing file: {candidate}")
+    for candidate in (
+        ROOT / "tools" / "ps5pkgx",
+        BUILD / "anyps5-hybrid" / "3rdparty" / "ps5pkg" / "ps5pkgx",
+        BUILD / "anyps5" / "3rdparty" / "ps5pkg" / "ps5pkgx",
+    ):
+        if candidate.is_file():
+            return candidate
+    which = shutil.which("ps5pkgx")
+    if which:
+        return Path(which)
+    fail("ps5pkgx not found (expected tools/ps5pkgx or Build/anyps5-hybrid/3rdparty/ps5pkg/ps5pkgx)")
+
+
+def list_package(image: Path, tool: Path | None = None) -> tuple[dict[str, tuple[bool, int]], list[str]]:
+    """Run `ps5pkgx l <image>` and return (entries_by_lower_path -> (is_dir, size, orig_path), notes)."""
+    ps5pkgx = tool or find_ps5pkgx()
+    result = subprocess.run([str(ps5pkgx), "l", str(image)], capture_output=True, text=True)
+    if result.returncode != 0:
+        err = result.stderr.strip()
+        if err.startswith("error: "):
+            err = err[7:]
+        fail(f"ps5pkgx failed on {image}: {err or f'exit code {result.returncode}'}")
+    entries: dict[str, tuple[bool, int, str]] = {}
+    notes: list[str] = []
+    for line in result.stdout.splitlines():
+        if line.startswith("# note "):
+            notes.append(line[7:])
+        elif len(line) > 4 and line[0] in ("D", "F") and line[1] == " ":
+            parts = line[2:].split(" ", 1)
+            if len(parts) != 2:
+                continue
+            try:
+                size = int(parts[0])
+            except ValueError:
+                continue
+            rel = parts[1].replace("\\", "/").strip("/")
+            entries[rel.lower()] = (line[0] == "D", size, rel)
+    return entries, notes
+
+
+def package_setup_paths(entries: dict[str, tuple[bool, int, str]], notes: list[str]) -> list[str]:
+    """Validate package/image layout and return the startup paths to extract."""
+    if "eboot.bin" not in entries:
+        why = f" ({'; '.join(notes)})" if notes else ""
+        fail(f"the game files inside this package or image cannot be read{why}")
+    if entries["eboot.bin"][0]:
+        fail("eboot.bin is a directory in the selected package or image")
+    for required_dir in ("sce_module", "sce_sys", "data"):
+        info = entries.get(required_dir)
+        if info is None or not info[0]:
+            fail(f"the package or image is missing {required_dir}")
+
+    paths = ["eboot.bin", "sce_sys"]
+    module_count = 0
+    for key, (is_dir, _size, orig) in sorted(entries.items()):
+        if is_dir or not key.startswith("sce_module/"):
+            continue
+        if key.endswith(".prx") and not key.endswith(".guest.prx"):
+            paths.append(orig)
+            module_count += 1
+    if module_count == 0:
+        fail("no original .prx modules were found in sce_module")
+    for optional in ("args.txt", "param.sfx"):
+        info = entries.get(optional)
+        if info is not None and not info[0]:
+            paths.append(info[2])
+    if "sce_sys/param.json" not in entries and "pkg_metadata/param.json" in entries:
+        paths.append(entries["pkg_metadata/param.json"][2])
+    return paths
+
+
+def materialize_package(image: Path, output: Path, tool: Path | None = None) -> Path:
+    """Extract only startup files (~260 MB) from a PS5 .pkg or image into output."""
+    image = image.expanduser().resolve()
+    output = output.expanduser().resolve()
+    if output == image or output in image.parents:
+        fail("The source package cannot be inside the generated setup directory.")
+    ps5pkgx = tool or find_ps5pkgx()
+    log(f"== reading package/image {image}")
+    entries, notes = list_package(image, ps5pkgx)
+    paths = package_setup_paths(entries, notes)
+    if output.exists():
+        shutil.rmtree(output)
+    output.mkdir(parents=True, exist_ok=True)
+    log(f"== extracting {len(paths)} startup items into {output}")
+    result = subprocess.run([str(ps5pkgx), "x", str(image), str(output), *paths],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        err = result.stderr.strip()
+        if err.startswith("error: "):
+            err = err[7:]
+        fail(f"ps5pkgx extraction failed: {err or f'exit code {result.returncode}'}")
+    meta_param = output / "pkg_metadata" / "param.json"
+    if meta_param.is_file():
+        (output / "sce_sys").mkdir(parents=True, exist_ok=True)
+        shutil.move(str(meta_param), str(output / "sce_sys" / "param.json"))
+    meta_dir = output / "pkg_metadata"
+    if meta_dir.is_dir():
+        shutil.rmtree(meta_dir)
+    return output
+
+
+def read_app0_image(run_dir: Path) -> Path | None:
+    marker = run_dir / APP0_IMAGE_FILE
+    if not marker.is_file():
+        return None
+    text = marker.read_text(encoding="utf-8").strip()
+    return Path(text) if text else None
 
 
 def host_needs_to_intel() -> bool:
@@ -165,11 +293,22 @@ def make_app0(game: Path, run: Path) -> None:
     shutil.copytree(game / "sce_module", modules)
 
 
-def relink(game: Path, run: Path, hybrid: bool) -> None:
+def relink(game: Path, run: Path, hybrid: bool, image_source: Path | None = None) -> None:
     relinker = find_relinker()
     libs = find_libs()
     run.mkdir(parents=True, exist_ok=True)
     make_app0(game, run)
+
+    args_file = run / "app0" / "args.txt"
+    if not args_file.exists():
+        args_file.write_text(DEFAULT_ARGS_TXT, encoding="utf-8")
+
+    marker = run / APP0_IMAGE_FILE
+    if image_source is not None:
+        marker.write_text(str(image_source.resolve()) + "\n", encoding="utf-8")
+        log(f"== {APP0_IMAGE_FILE}: streaming /app0 in place from {image_source.resolve()}")
+    elif marker.exists():
+        marker.unlink()
 
     target = run / "AstroBot"
     command = [str(relinker), "--registry"]
@@ -194,7 +333,15 @@ def relink(game: Path, run: Path, hybrid: bool) -> None:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    validate_game(Path(args.game))
+    source = Path(args.game).expanduser().resolve()
+    if source.is_file() and is_image_source(source):
+        ps5pkgx = find_ps5pkgx()
+        entries, notes = list_package(source, ps5pkgx)
+        package_setup_paths(entries, notes)
+        log(f"== package/image ok: {source} ({len(entries)} entries)")
+        log(f"== ps5pkgx:  {ps5pkgx}")
+    else:
+        validate_game(source)
     find_relinker()
     find_libs()
     log(f"== relinker: {find_relinker()}")
@@ -203,7 +350,19 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
-    game = Path(args.game).expanduser().resolve()
+    source = Path(args.game).expanduser().resolve()
+    image_source: Path | None = None
+    if source.is_file() and is_image_source(source):
+        image_source = source
+        if args.hybrid:
+            game = PKG_SOURCE.resolve()
+            recorded = read_app0_image(RUN)
+            if recorded is None or recorded.resolve() != image_source:
+                fail("The base runtime belongs to a different or moved package/image; run 'setup' without --hybrid first.")
+        else:
+            game = materialize_package(image_source, PKG_SOURCE)
+    else:
+        game = source
     param = validate_game(game)
     if args.hybrid:
         if not (RUN / "AstroBot").is_file():
@@ -217,7 +376,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
                         "--run", str(RUN_HYBRID), "--game", str(game)], check=True)
     else:
         unwrap(game)
-        relink(game, RUN, False)
+        relink(game, RUN, False, image_source=image_source)
     log(f"== done ({param.get('contentVersion', 'unknown')})")
     return 0
 
@@ -259,6 +418,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         mods = ROOT / "mods"
         if mods.is_dir():
             env["APS5_PATH_OVERLAYS"] = f"/app0={mods}"
+    # Streamed /app0 package or image recorded during setup.
+    if not env.get("APS5_APP0_IMAGE"):
+        recorded_image = read_app0_image(run)
+        if recorded_image is not None:
+            if not recorded_image.is_file():
+                fail(f"recorded /app0 image is missing: {recorded_image} (reconnect its drive or run setup again)")
+            env["APS5_APP0_IMAGE"] = str(recorded_image)
     if args.hybrid:
         env.setdefault("APS5_GPU_ENGINE", "kyty")
         env.setdefault("APS5_HOST_IMPORT_MIB", "11264")

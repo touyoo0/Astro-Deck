@@ -27,6 +27,14 @@ cmake --build "$BUILD" --parallel
 echo "== building system libraries"
 cmake --build "$BUILD" --target libs --parallel
 
+if [ -d "$SRC/3rdparty/ps5pkg" ]; then
+  echo "== building ps5pkgx"
+  cmake --build "$BUILD" --target ps5pkgx --parallel
+fi
+
 echo "== done:"
 echo "  relinker: $BUILD/core/relinker/relinker"
 echo "  libs:     $BUILD/core/libs/libs"
+if [ -f "$BUILD/3rdparty/ps5pkg/ps5pkgx" ]; then
+  echo "  ps5pkgx:  $BUILD/3rdparty/ps5pkg/ps5pkgx"
+fi

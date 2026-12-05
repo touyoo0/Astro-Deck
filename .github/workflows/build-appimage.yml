@@ -1,0 +1,63 @@
+name: Build AstroDeck-Setup AppImage
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to attach the AppImage to (e.g. v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run installer unit tests
+        run: python3 -m unittest discover -s Tests -p 'test_linux_installer.py' -v
+
+      - name: Download appimagetool
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+
+      - name: Build AstroDeck-Setup-x86_64.AppImage
+        env:
+          APPIMAGETOOL: /tmp/appimagetool
+        run: |
+          set -euo pipefail
+          chmod +x installer/build-appimage.sh installer/AstroDeck-Setup.py
+          installer/build-appimage.sh AstroDeck-Setup-x86_64.AppImage
+          ls -lh AstroDeck-Setup-x86_64.AppImage AstroDeck-Setup-x86_64.AppImage.sha256
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AstroDeck-Setup-x86_64.AppImage
+          path: |
+            AstroDeck-Setup-x86_64.AppImage
+            AstroDeck-Setup-x86_64.AppImage.sha256
+
+      - name: Attach to GitHub Release (on tag push or release_tag input)
+        if: ${{ github.ref_type == 'tag' || inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Astro-Deck $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" AstroDeck-Setup-x86_64.AppImage AstroDeck-Setup-x86_64.AppImage.sha256 --clobber

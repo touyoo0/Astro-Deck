@@ -130,8 +130,45 @@ public sealed class AppSettingsStore
             // A damaged settings file falls back to defaults; the user can save again.
         }
 
-        return new AppSettings();
+        return IsSteamDeck() ? CreateSteamDeckDefaults() : new AppSettings();
     }
+
+    public static bool IsSteamDeck()
+    {
+        if (string.Equals(Environment.GetEnvironmentVariable("SteamDeck"), "1", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        try
+        {
+            const string boardPath = "/sys/devices/virtual/dmi/id/board_name";
+            if (File.Exists(boardPath))
+            {
+                var board = File.ReadAllText(boardPath).Trim();
+                return string.Equals(board, "Jupiter", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(board, "Galileo", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        catch
+        {
+        }
+        return false;
+    }
+
+    public static AppSettings CreateSteamDeckDefaults() => new()
+    {
+        Width = 1280,
+        Height = 800,
+        Fullscreen = true,
+        FpsLimit = 40,
+        VSync = true,
+        Lighting = 1, // Faster (NonRT) lighting for RDNA2 Van Gogh
+        ControllerPrompts = ControllerPrompts.Xbox,
+        PadMotion = true,
+        TriggerState = true,
+        DirectAudio = true,
+        ShaderCache = true,
+    };
 
     public void Save(AppSettings settings)
     {
@@ -289,9 +326,9 @@ public sealed class Backend
             return;
         }
 
-        if (!Directory.Exists(settings.GamePath))
+        if (!Directory.Exists(settings.GamePath) && !File.Exists(settings.GamePath))
         {
-            SetStatus("Game dump not found");
+            SetStatus("Game dump or package not found");
             return;
         }
 
@@ -341,9 +378,28 @@ public sealed class Backend
                 arguments.Add(settings.AudioSink.Trim());
             }
         }
+        bool isDeck = AppSettingsStore.IsSteamDeck();
         arguments.Add("--env");
         arguments.Add("APS5_HOST_IMPORT_MIB");
-        arguments.Add("11264");
+        arguments.Add(isDeck ? "7168" : "11264");
+        if (isDeck)
+        {
+            arguments.Add("--env");
+            arguments.Add("KYTY_CPU_RESERVE_SCALE");
+            arguments.Add("1");
+            arguments.Add("--env");
+            arguments.Add("KYTY_VRAM_GC_BUDGET");
+            arguments.Add("4096");
+            arguments.Add("--env");
+            arguments.Add("KYTY_VRAM_IDLE_KEEP_POOLS_MB");
+            arguments.Add("256");
+            arguments.Add("--env");
+            arguments.Add("PS5PKG_NAPS_CACHE_MIB");
+            arguments.Add("64");
+            arguments.Add("--env");
+            arguments.Add("PS5PKG_DECODE_THREADS");
+            arguments.Add("2");
+        }
         arguments.AddRange(DisplayArguments(settings));
         WindowSizeOptions.RuntimeSize(settings.WindowSize, settings.Width, settings.Height,
             out var windowWidth, out var windowHeight);
@@ -642,7 +698,7 @@ public sealed class Backend
                     label,
                     family,
                     family != "Generic",
-                    family is "PlayStation" or "Switch Pro",
+                    family is "PlayStation" or "Switch Pro" or "Steam Deck",
                     family == "PlayStation"));
             }
         }
@@ -659,6 +715,13 @@ public sealed class Backend
 
     private static string PadFamily(string name)
     {
+        if (name.Contains("Steam Deck", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Valve Steam", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Neptune", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Steam Deck";
+        }
+
         if (name.Contains("DualSense", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("DualShock", StringComparison.OrdinalIgnoreCase) ||
             name.Contains("PlayStation", StringComparison.OrdinalIgnoreCase))

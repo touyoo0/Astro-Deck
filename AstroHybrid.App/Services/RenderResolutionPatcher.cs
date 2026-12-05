@@ -43,6 +43,13 @@ namespace AstroHybrid.App.Services
         internal static string CreateFixed1080pVariant(string sourcePath) =>
             CreateVariant(sourcePath, "Fixed1080p", "Fixed 1080p", Fixed1080pSites);
 
+        internal static string CreateCustomVariant(string sourcePath, int width, int height, string suffix)
+        {
+            if (width <= 0 || height <= 0 || (width % 64) != 0 || (height % 8) != 0)
+                throw new InvalidDataException($"Internal resolution {width}x{height} must be aligned to 64x8.");
+            return CreateVariant(sourcePath, suffix, $"{width}x{height}", InternalSizeSites(width, height));
+        }
+
         internal static string CreateFixed4KVariant(string sourcePath) =>
             CreateVariant(sourcePath, "Fixed4K", "Fixed 4K", Fixed4KSites);
 
