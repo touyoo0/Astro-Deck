@@ -94,6 +94,27 @@ class AstroDeckEntryTests(unittest.TestCase):
             self.assertEqual(parsed["KYTY_GPU_HEIGHT"], "600")
             self.assertEqual(parsed["APS5_HOST_IMPORT_MIB"], "6144")
 
+    def test_steam_runtime_ld_library_path_is_stripped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            shutil.copy2(ASTRO_DECK_SH, stage / "astro-deck.sh")
+            (stage / "lib").mkdir()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "LD_LIBRARY_PATH": "/home/deck/.local/share/Steam/ubuntu12_32/steam-runtime/lib/x86_64-linux-gnu:/opt/custom/lib",
+                "LD_PRELOAD": "/home/deck/.local/share/Steam/ubuntu12_32/gameoverlayrenderer.so",
+            }
+            res = subprocess.run(
+                ["bash", str(stage / "astro-deck.sh"), "--check-env"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            parsed = parse_env_output(res.stdout)
+            self.assertNotIn("steam-runtime", parsed["LD_LIBRARY_PATH"])
+            self.assertEqual(parsed["LD_LIBRARY_PATH"], f"/opt/custom/lib:{stage / 'lib'}")
+
 
 if __name__ == "__main__":
     unittest.main()

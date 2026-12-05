@@ -149,9 +149,36 @@ export ASTRO_DECK_INTERNAL_RES="${RES_OVERRIDE:-${ASTRO_DECK_INTERNAL_RES:-$DEFA
 export ASTRO_DECK_NONRT="${ASTRO_DECK_NONRT:-$DEFAULT_NONRT}"
 export ASTRO_DECK_ASPECT_1610="${ASTRO_DECK_ASPECT_1610:-1}"
 
-# Bundled non-system shared libraries (for SteamOS immutable rootfs compatibility).
+# Strip Steam Linux Runtime (ubuntu12_32/steam-runtime) paths injected by Steam
+# Gaming Mode, which ship ancient libstdc++/libcrypto that crash .NET 8 and Kyty.
+sanitize_ld_library_path() {
+    local raw="${1:-}"
+    local cleaned=""
+    local IFS=':'
+    local entry
+    for entry in $raw; do
+        [ -n "$entry" ] || continue
+        case "$entry" in
+            *steam-runtime*|*ubuntu12_32*|*ubuntu12_64*|*pressure-vessel*) continue ;;
+        esac
+        cleaned="${cleaned:+$cleaned:}$entry"
+    done
+    printf '%s' "$cleaned"
+}
+
+CLEAN_LD="$(sanitize_ld_library_path "${LD_LIBRARY_PATH:-}")"
 if [ -d "$ROOT/lib" ]; then
-    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$ROOT/lib"
+    export LD_LIBRARY_PATH="${CLEAN_LD:+$CLEAN_LD:}$ROOT/lib"
+elif [ -n "$CLEAN_LD" ]; then
+    export LD_LIBRARY_PATH="$CLEAN_LD"
+else
+    unset LD_LIBRARY_PATH
+fi
+
+# Unset Steam Overlay LD_PRELOAD by default (32-bit gameoverlayrenderer.so can break
+# .NET 8 Avalonia and Vulkan layers on SteamOS). Opt in with ASTRO_DECK_KEEP_PRELOAD=1.
+if [ "${ASTRO_DECK_KEEP_PRELOAD:-0}" != "1" ] && [ -n "${LD_PRELOAD:-}" ]; then
+    unset LD_PRELOAD
 fi
 
 # Detect Steam Deck Gaming Mode / Gamescope session.
@@ -331,14 +358,31 @@ start_audio_router() {
     fi
 }
 
+enable_launch_log() {
+    mkdir -p "$ROOT/Logs" 2>/dev/null || return 0
+    local log_file="$ROOT/Logs/astro-deck.log"
+    exec >> "$log_file" 2>&1
+    echo "=== Astro-Deck launch $(date -Iseconds) (mode=$MODE gaming=$IN_GAMING_MODE DISPLAY=${DISPLAY:-} WAYLAND=${WAYLAND_DISPLAY:-}) ==="
+}
+
 launch_gui() {
     mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true
+    export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT="${DOTNET_SYSTEM_GLOBALIZATION_INVARIANT:-1}"
     local ui_args=()
     if [ "$IN_GAMING_MODE" = "1" ]; then
         ui_args+=(--deck-home)
     fi
     if [ -x "$ROOT/AstroHybrid" ]; then
         cd "$ROOT"
+        if [ "$MODE" = "auto" ]; then
+            local rc=0
+            "$ROOT/AstroHybrid" "${ui_args[@]}" "${EXTRA_ARGS[@]}" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+                echo "astro-deck: AstroHybrid exited with code $rc; falling back to direct game launch" >&2
+                return "$rc"
+            fi
+            exit 0
+        fi
         exec "$ROOT/AstroHybrid" "${ui_args[@]}" "${EXTRA_ARGS[@]}"
     elif [ -x "$ROOT/Tools/linux/launch-gui.sh" ]; then
         cd "$ROOT"
@@ -364,6 +408,8 @@ launch_game() {
     exec "$binary" "${EXTRA_ARGS[@]}"
 }
 
+enable_launch_log
+
 case "$MODE" in
     launcher)
         launch_gui || { echo "astro-deck: launcher binary not found at $ROOT/AstroHybrid" >&2; exit 1; }
@@ -373,7 +419,7 @@ case "$MODE" in
         ;;
     auto)
         if [ -x "$ROOT/AstroHybrid" ]; then
-            launch_gui
+            launch_gui || launch_game
         else
             launch_game
         fi
