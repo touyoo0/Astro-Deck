@@ -76,7 +76,7 @@ index a2bb19793c..5218a91e34 100644
  std::string Folded(std::string_view text) {
      std::string folded(text);
      for (auto& value : folded) if (value >= 'A' && value <= 'Z') value = static_cast<char>(value + ('a' - 'A'));
-@@ -147,7 +145,21 @@ public:
+@@ -147,7 +145,20 @@ public:
              source = sources_[handle];
          }
          try {
@@ -97,7 +97,7 @@ index a2bb19793c..5218a91e34 100644
          } catch (const std::exception& error) {
              throw std::runtime_error(name_ + " is damaged: " + node.name + " cannot be read at offset " + std::to_string(offset) + ": " + error.what());
          }
-@@ -179,14 +191,9 @@ private:
+@@ -179,14 +190,9 @@ private:
      std::mutex mutex_;
      std::vector<std::shared_ptr<ps5::Source>> sources_;
  };
