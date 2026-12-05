@@ -1,0 +1,30 @@
+From 2fa13524f0590d5c6d95474e5b45d97285a64989 Mon Sep 17 00:00:00 2001
+From: Astro-Deck <astro-deck@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:32:54 +0100
+Subject: [PATCH] fix(linux): strip bare -static from ps5pkgx link flags when
+ linking OpenSSL
+
+---
+ CMakeLists.txt | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b242dab..3503e70 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -50,6 +50,12 @@ if(PS5PKG_CORE_COMPILE_OPTIONS)
+ endif()
+ 
+ if(PS5PKG_BUILD_TOOLS)
++  if(NOT WIN32)
++    # Host superprojects (e.g. AnyPS5) may set -static globally in CMAKE_EXE_LINKER_FLAGS,
++    # which conflicts with linking OpenSSL's shared libcrypto.so. Strip bare -static while
++    # keeping -static-libgcc / -static-libstdc++.
++    string(REGEX REPLACE "(^|[ \t])-static([ \t]|$)" "\\1\\2" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
++  endif()
+   ps5pkg_add_core(ps5pkg_core_tool)
+   add_executable(ps5pkgx tools/ps5pkgx.cpp)
+   target_link_libraries(ps5pkgx PRIVATE ps5pkg_core_tool)
+-- 
+2.43.0
+
