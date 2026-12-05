@@ -1,23 +1,18 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c4094d4ac92d147eb180e438005e5a960b7f4742 Mon Sep 17 00:00:00 2001
 From: Astro-Deck <astro-deck@users.noreply.github.com>
-Date: Sat, 5 Dec 2026 14:15:00 +0100
+Date: Sat, 5 Dec 2026 20:24:13 +0100
 Subject: [PATCH] linux: enable ps5pkg /app0 image backend and ps5pkgx
 
-Build 3rdparty/ps5pkg (using OpenSSL on Linux) and link ps5pkg_core into
-libc on Linux so APS5_APP0_IMAGE and app0.{pkg,ffpfsc,ffpfs,ffpkg,exfat}
-stream directly in place without extraction. Stage reads through a host
-buffer on non-Windows so pread(2) never hits EFAULT on Kyty-protected
-guest pages.
 ---
  cmake/Ps5Pkg.cmake                    | 12 +++++-------
  core/libs/prx/libc/CMakeLists.txt     |  5 +----
- core/libs/prx/libc/src/AppArchive.cpp | 27 ++++++++++++++++-----------
+ core/libs/prx/libc/src/AppArchive.cpp | 22 ++++++++++++++--------
  core/libs/tests/GuestAppArchive.cpp   |  4 ----
  docs/dev/ENVIRONMENT.md               |  2 +-
- 5 files changed, 23 insertions(+), 27 deletions(-)
+ 5 files changed, 21 insertions(+), 24 deletions(-)
 
 diff --git a/cmake/Ps5Pkg.cmake b/cmake/Ps5Pkg.cmake
-index 23a5915b6c..f497d0c192 100644
+index 23a5915b6c..5ce634721d 100644
 --- a/cmake/Ps5Pkg.cmake
 +++ b/cmake/Ps5Pkg.cmake
 @@ -1,8 +1,6 @@
@@ -35,11 +30,11 @@ index 23a5915b6c..f497d0c192 100644
  endif()
 +add_subdirectory(${CMAKE_SOURCE_DIR}/3rdparty/ps5pkg ${CMAKE_BINARY_DIR}/3rdparty/ps5pkg)
 diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
-index 5235cad706..7a19a6e823 100644
+index 5235cad706..2f1b54cb17 100644
 --- a/core/libs/prx/libc/CMakeLists.txt
 +++ b/core/libs/prx/libc/CMakeLists.txt
 @@ -127,10 +127,7 @@ target_include_directories(libc PRIVATE
-     ${CMAKE_CURRENT_SOURCE_DIR}/include
+         ${LIBS_INCLUDE_DIR}
  )
  
 -target_link_libraries(libc PRIVATE zarchive)
@@ -51,7 +46,7 @@ index 5235cad706..7a19a6e823 100644
  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
      target_compile_options(libc PRIVATE -ffp-contract=off)
 diff --git a/core/libs/prx/libc/src/AppArchive.cpp b/core/libs/prx/libc/src/AppArchive.cpp
-index a2bb19793c..5218a91e34 100644
+index a2bb19793c..156c6ba872 100644
 --- a/core/libs/prx/libc/src/AppArchive.cpp
 +++ b/core/libs/prx/libc/src/AppArchive.cpp
 @@ -3,12 +3,11 @@
@@ -113,10 +108,10 @@ index a2bb19793c..5218a91e34 100644
  
  struct Archive {
 diff --git a/core/libs/tests/GuestAppArchive.cpp b/core/libs/tests/GuestAppArchive.cpp
-index c289e5cb12..89f2c8d101 100644
+index c289e5cb12..96400073de 100644
 --- a/core/libs/tests/GuestAppArchive.cpp
 +++ b/core/libs/tests/GuestAppArchive.cpp
-@@ -253,11 +253,7 @@ void PackageInvalid(const std::filesystem::path& root) {
+@@ -252,11 +252,7 @@ void PackageInvalid(const std::filesystem::path& root) {
      { std::ofstream package(root / "app0.pkg", std::ios::binary); package << "not a package"; }
      AppArchiveNode node{};
      bool thrown = false;
@@ -129,7 +124,7 @@ index c289e5cb12..89f2c8d101 100644
      Require(thrown, "an unreadable app0.pkg was not reported");
  }
 diff --git a/docs/dev/ENVIRONMENT.md b/docs/dev/ENVIRONMENT.md
-index 150e2ac0f6..d3f4a19944 100644
+index 150e2ac0f6..62c20363ac 100644
 --- a/docs/dev/ENVIRONMENT.md
 +++ b/docs/dev/ENVIRONMENT.md
 @@ -12,7 +12,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
@@ -143,3 +138,4 @@ index 150e2ac0f6..d3f4a19944 100644
  | `APS5_SYNC_COMPLETION_LABELS_ONLY` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | a resource read waits for the GPU only for labels whose value lands at batch completion (or queued labels), not for labels the GPU itself stores in stream order; an empty value or one starting with `0` leaves it off |
 -- 
 2.43.0
+
